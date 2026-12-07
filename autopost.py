@@ -1,17 +1,17 @@
 """Publicador agendado de Reels de teste.
 
-Le uma fila numa planilha Google e publica como Reel de teste pela API do
-Instagram, mandando a Meta o link direto do video numa pasta do Google Drive
-(a pasta precisa estar como "qualquer pessoa com o link"). So publica videos
-aprovados (coluna Acao = "OK PUBLICAR!" na aba de videos). Pensado para rodar no
-GitHub Actions; todos os IDs e chaves vem de variaveis de ambiente (segredos).
+Le a aba de videos de uma planilha Google e publica como Reel de teste pela API
+do Instagram os videos com Acao = "OK PUBLICAR!" cujo horario em "Publicar em"
+ja chegou. Manda a Meta o link direto do video numa pasta do Google Drive (a
+pasta precisa estar como "qualquer pessoa com o link"). O resultado vai para
+colunas proprias do robo (IG Media ID, IG Postado em, IG Link, IG Erro).
 
 Variaveis: IG_USER_ID, IG_TOKEN, GOOGLE_SA_JSON, SHEET_ID, DRIVE_FOLDER_ID,
-           GRAPH_VERSION (opcional), FILA_ABA (opcional), FUSO (opcional)
+           GRAPH_VERSION (opcional), VIDEOS_ABA (opcional), FUSO (opcional)
 
 Comandos:
     python autopost.py status   -> confere conta, cota, planilha e pasta
-    python autopost.py postar   -> publica as linhas da fila cujo horario chegou
+    python autopost.py postar   -> publica os videos aprovados cujo horario chegou
 """
 
 import json
@@ -30,20 +30,16 @@ GRAPH = "https://graph.facebook.com"
 SHEETS = "https://sheets.googleapis.com/v4/spreadsheets"
 DRIVE = "https://www.googleapis.com/drive/v3/files"
 
-FILA_ABA = os.environ.get("FILA_ABA", "Testes Instagram")
 VIDEOS_ABA = os.environ.get("VIDEOS_ABA", "Vídeos gerados")
 APROVADO = "OK PUBLICAR!"
 ATRASO_MAX_H = 24  # agendado ha mais tempo que isso nao publica sozinho
 FUSO = ZoneInfo(os.environ.get("FUSO", "America/Sao_Paulo"))
 MAX_POR_RODADA = 2
 
-COLUNAS = [
-    "Vídeo gerado", "Agendar para", "Legenda", "Estratégia",
-    "Media ID", "Postado em", "Link",
-    "Views", "Alcance", "Compart.", "Salvam.", "Tempo médio (s)", "Seguidores",
-    "Tx compart.", "Tx salvam.", "Retenção", "Nota", "Sugestão", "Coletado em",
-    "Levado pros seguidores?", "Erro",
-]
+COL_ID, COL_ACAO, COL_QUANDO, COL_LEGENDA = "ID", "Ação", "Publicar em", "Legenda"
+COL_MEDIA, COL_POSTADO, COL_LINK, COL_ERRO = "IG Media ID", "IG Postado em", "IG Link", "IG Erro"
+COL_HIST = "IG Anteriores"
+COLUNAS_ROBO = [COL_MEDIA, COL_POSTADO, COL_LINK, COL_ERRO, COL_HIST]
 
 
 # ------------------------------------------------------------------ config
@@ -116,6 +112,22 @@ def ig(cfg, metodo, caminho, **params):
         return r.json()
 
 
+def reel_no_ar(cfg, media_id):
+    """True se o reel ainda existe para a API; False se foi arquivado ou apagado
+    (a API responde 'nao existe', code 100 / subcode 33)."""
+    r = requests.get(f"{GRAPH}/{cfg.versao}/{media_id}",
+                     params={"fields": "id", "access_token": cfg.ig_token}, timeout=60)
+    if r.ok:
+        return True
+    try:
+        e = r.json().get("error", {})
+    except Exception:
+        e = {}
+    if e.get("code") == 100 and e.get("error_subcode") == 33:
+        return False
+    raise ErroAPI("Nao consegui conferir o reel anterior: " + _msg_erro(r))
+
+
 def ig_post_json(cfg, caminho, corpo):
     r = requests.post(f"{GRAPH}/{cfg.versao}/{caminho}",
                       json=dict(corpo, access_token=cfg.ig_token), timeout=120)
@@ -176,45 +188,33 @@ def aba_q(nome):
     return "'" + nome.replace("'", "''") + "'"
 
 
-def garantir_aba(cfg):
-    meta = g(cfg, "GET", f"{SHEETS}/{cfg.sheet}",
-             params={"fields": "sheets.properties.title"}).json()
-    titulos = [s["properties"]["title"] for s in meta.get("sheets", [])]
-    if FILA_ABA in titulos:
-        return False
-    g(cfg, "POST", f"{SHEETS}/{cfg.sheet}:batchUpdate",
-      json={"requests": [{"addSheet": {"properties": {"title": FILA_ABA}}}]})
-    g(cfg, "PUT", f"{SHEETS}/{cfg.sheet}/values/{aba_q(FILA_ABA)}!A1",
-      params={"valueInputOption": "RAW"}, json={"values": [COLUNAS]})
-    return True
-
-
-def ler_fila(cfg):
-    r = g(cfg, "GET", f"{SHEETS}/{cfg.sheet}/values/{aba_q(FILA_ABA)}!A1:AZ")
-    linhas = r.json().get("values", [])
-    if not linhas:
-        return {}, []
-    cab = {nome.strip(): i for i, nome in enumerate(linhas[0]) if nome.strip()}
-    return cab, linhas[1:]
-
-
 def ler_videos(cfg):
-    """Mapa ID do video -> {'acao':..., 'legenda':...} da aba de videos."""
-    r = g(cfg, "GET", f"{SHEETS}/{cfg.sheet}/values/{aba_q(VIDEOS_ABA)}!A1:AZ")
+    """Le a aba de videos; garante as colunas do robo no fim do cabecalho."""
+    r = g(cfg, "GET", f"{SHEETS}/{cfg.sheet}/values/{aba_q(VIDEOS_ABA)}!A1:BZ")
     linhas = r.json().get("values", [])
     if not linhas:
-        return {}
+        raise ErroAPI(f"A aba '{VIDEOS_ABA}' esta vazia ou nao existe.")
     cab = {n.strip(): i for i, n in enumerate(linhas[0]) if n.strip()}
-    for c in ("ID", "Ação"):
+    for c in (COL_ID, COL_ACAO, COL_QUANDO):
         if c not in cab:
             raise ErroAPI(f"A aba '{VIDEOS_ABA}' precisa da coluna '{c}'.")
-    mapa = {}
-    for linha in linhas[1:]:
-        vid = celula(linha, cab, "ID")
-        if vid:
-            mapa[vid] = {"acao": celula(linha, cab, "Ação"),
-                         "legenda": celula(linha, cab, "Legenda")}
-    return mapa
+    faltando = [c for c in COLUNAS_ROBO if c not in cab]
+    if faltando:
+        inicio = len(linhas[0])
+        meta = g(cfg, "GET", f"{SHEETS}/{cfg.sheet}",
+                 params={"fields": "sheets.properties"}).json()
+        props = next(s["properties"] for s in meta["sheets"]
+                     if s["properties"]["title"] == VIDEOS_ABA)
+        precisa = inicio + len(faltando) - props["gridProperties"]["columnCount"]
+        if precisa > 0:
+            g(cfg, "POST", f"{SHEETS}/{cfg.sheet}:batchUpdate", json={"requests": [
+                {"appendDimension": {"sheetId": props["sheetId"], "dimension": "COLUMNS",
+                                     "length": precisa}}]})
+        g(cfg, "PUT", f"{SHEETS}/{cfg.sheet}/values/{aba_q(VIDEOS_ABA)}!{col_letra(inicio)}1",
+          params={"valueInputOption": "RAW"}, json={"values": [faltando]})
+        for j, c in enumerate(faltando):
+            cab[c] = inicio + j
+    return cab, linhas[1:]
 
 
 def col_letra(i):
@@ -227,12 +227,12 @@ def col_letra(i):
 
 
 def escrever(cfg, cab, linha_num, valores):
-    """Grava so as colunas pedidas, na linha da planilha (1-based)."""
+    """Grava so as colunas do robo pedidas, na linha da planilha (1-based)."""
     dados = []
     for nome, valor in valores.items():
-        if nome not in cab:
+        if nome not in cab or nome not in COLUNAS_ROBO:
             continue
-        dados.append({"range": f"{aba_q(FILA_ABA)}!{col_letra(cab[nome])}{linha_num}",
+        dados.append({"range": f"{aba_q(VIDEOS_ABA)}!{col_letra(cab[nome])}{linha_num}",
                       "values": [[valor]]})
     if dados:
         g(cfg, "POST", f"{SHEETS}/{cfg.sheet}/values:batchUpdate",
@@ -292,16 +292,14 @@ def cmd_status(cfg):
     print(f"Instagram: ok ({perfil.get('followers_count')} seguidores, "
           f"{perfil.get('media_count')} publicacoes)")
     print(f"Cota API:  {d.get('quota_usage')} de {d.get('config', {}).get('quota_total')} em 24 h")
-    criada = garantir_aba(cfg)
-    cab, linhas = ler_fila(cfg)
-    print(f"Planilha:  ok; aba '{FILA_ABA}' " + ("criada agora" if criada else "encontrada")
-          + f", {len(linhas)} linha(s)")
-    faltando = [c for c in ("Vídeo gerado", "Agendar para", "Media ID", "Erro") if c not in cab]
-    if faltando:
-        print(f"AVISO: colunas faltando na fila: {', '.join(faltando)}")
-    videos = ler_videos(cfg)
-    aprovados = sum(1 for v in videos.values() if v["acao"].strip().upper() == APROVADO)
-    print(f"Vídeos:    {len(videos)} na aba '{VIDEOS_ABA}', {aprovados} com Ação = '{APROVADO}'")
+    cab, linhas = ler_videos(cfg)
+    aprovados = [l for l in linhas if celula(l, cab, COL_ACAO).upper() == APROVADO]
+    pendentes = [l for l in aprovados if not celula(l, cab, COL_MEDIA)]
+    print(f"Planilha:  ok; {len(linhas)} linha(s) em '{VIDEOS_ABA}', {len(aprovados)} com "
+          f"'{APROVADO}', {len(pendentes)} ainda nao publicada(s) no Instagram")
+    for l in pendentes[:10]:
+        print(f"           - {celula(l, cab, COL_ID)}  Publicar em: "
+              f"{celula(l, cab, COL_QUANDO) or '(vazio)'}")
     r = g(cfg, "GET", DRIVE, params={
         "q": f"'{cfg.pasta}' in parents and trashed = false",
         "fields": "files(name)", "pageSize": 1000})
@@ -311,43 +309,49 @@ def cmd_status(cfg):
 
 
 def cmd_postar(cfg):
-    garantir_aba(cfg)
-    cab, linhas = ler_fila(cfg)
-    for c in ("Vídeo gerado", "Agendar para", "Media ID", "Erro"):
-        if c not in cab:
-            sair(f"A aba '{FILA_ABA}' precisa da coluna '{c}'.")
+    cab, linhas = ler_videos(cfg)
     agora_ = agora()
-    videos = ler_videos(cfg)
     pendentes = []
     for i, linha in enumerate(linhas, start=2):
-        codigo = celula(linha, cab, "Vídeo gerado")
-        quando_txt = celula(linha, cab, "Agendar para")
-        if not codigo or not quando_txt:
+        codigo = celula(linha, cab, COL_ID)
+        if not codigo or celula(linha, cab, COL_ACAO).upper() != APROVADO:
             continue
-        if celula(linha, cab, "Media ID") or celula(linha, cab, "Erro"):
+        if celula(linha, cab, COL_ERRO):
+            continue
+        quando_txt = celula(linha, cab, COL_QUANDO)
+        if not quando_txt:
             continue
         quando = ler_data(quando_txt)
         if quando is None:
-            escrever(cfg, cab, i, {"Erro": f"Data invalida em 'Agendar para': {quando_txt}"})
+            escrever(cfg, cab, i, {COL_ERRO: f"Data invalida em '{COL_QUANDO}': {quando_txt}"})
             continue
         if quando > agora_:
             continue
-        info = videos.get(codigo)
-        if info is None:
-            escrever(cfg, cab, i, {"Erro": f"{codigo} nao existe na aba '{VIDEOS_ABA}'"})
-            continue
-        if info["acao"].strip().upper() != APROVADO:
-            print(f"Linha {i}: {codigo} no horario, mas Ação = '{info['acao']}' "
-                  f"(precisa ser '{APROVADO}'); aguardando aprovacao")
-            continue
+        anterior = celula(linha, cab, COL_MEDIA)
+        if anterior:
+            # Ja publicado: so reposta se 'Publicar em' for mais novo que a
+            # ultima publicacao E o reel anterior tiver sido arquivado/apagado.
+            postado = ler_data(celula(linha, cab, COL_POSTADO))
+            if postado is None or quando <= postado:
+                continue
         atraso_h = (agora_ - quando).total_seconds() / 3600
         if atraso_h > ATRASO_MAX_H:
-            escrever(cfg, cab, i, {"Erro": f"Horario passou ha {atraso_h:.0f} h sem publicar; "
-                                           "reagende em 'Agendar para' e apague este erro"})
+            escrever(cfg, cab, i, {COL_ERRO: f"Horario passou ha {atraso_h:.0f} h sem publicar; "
+                                             f"ajuste '{COL_QUANDO}' e apague este erro"})
             continue
-        pendentes.append((quando, i, linha, info))
+        if anterior:
+            try:
+                no_ar = reel_no_ar(cfg, anterior)
+            except ErroAPI as e:
+                print(f"Linha {i}: {codigo}: {e}")
+                continue
+            if no_ar:
+                escrever(cfg, cab, i, {COL_ERRO: "Repostagem pedida, mas o reel anterior ainda "
+                                                 "esta no ar: arquive-o e apague este erro"})
+                continue
+        pendentes.append((quando, i, linha))
     pendentes.sort(key=lambda x: (x[0], x[1]))
-    print(f"{agora_:%d/%m/%Y %H:%M}: {len(pendentes)} publicacao(oes) liberada(s) no horario")
+    print(f"{agora_:%d/%m/%Y %H:%M}: {len(pendentes)} publicacao(oes) no horario")
     if not pendentes:
         return
 
@@ -358,30 +362,26 @@ def cmd_postar(cfg):
         print("Cota da API esgotada; tenta na proxima rodada.")
         return
 
-    for quando, num, linha, info in pendentes[:min(MAX_POR_RODADA, livre)]:
-        codigo = celula(linha, cab, "Vídeo gerado")
-        # A descricao vem da coluna Legenda da aba de videos (fonte unica para
-        # todas as redes); a Legenda da fila so e usada se aquela estiver vazia.
-        legenda = info["legenda"] or celula(linha, cab, "Legenda")
-        estrategia = (celula(linha, cab, "Estratégia") or "MANUAL").upper()
-        if estrategia not in ("MANUAL", "SS_PERFORMANCE"):
-            estrategia = "MANUAL"
-        print(f"Linha {num}: {codigo} (agendado {quando:%d/%m %H:%M})")
+    for quando, num, linha in pendentes[:min(MAX_POR_RODADA, livre)]:
+        codigo = celula(linha, cab, COL_ID)
+        legenda = celula(linha, cab, COL_LEGENDA)
+        print(f"Linha {num}: {codigo} (Publicar em {quando:%d/%m %H:%M})")
         try:
             arq = achar_video(cfg, codigo)
-            media_id, link = publicar_reel_teste(cfg, arq["id"], legenda, estrategia)
+            media_id, link = publicar_reel_teste(cfg, arq["id"], legenda, "MANUAL")
         except ErroAPI as e:
             print(f"  ERRO: {e}")
-            escrever(cfg, cab, num, {"Erro": f"{agora():%d/%m/%Y %H:%M} {e}"[:500]})
+            escrever(cfg, cab, num, {COL_ERRO: f"{agora():%d/%m/%Y %H:%M} {e}"[:500]})
             continue
-        valores = {"Media ID": media_id, "Postado em": f"{agora():%d/%m/%Y %H:%M}",
-                   "Link": link}
-        if not celula(linha, cab, "Estratégia"):
-            valores["Estratégia"] = estrategia
-        if not celula(linha, cab, "Legenda") and legenda:
-            valores["Legenda"] = legenda
+        valores = {COL_MEDIA: media_id, COL_LINK: link,
+                   COL_POSTADO: f"{agora():%d/%m/%Y %H:%M}"}
+        anterior = celula(linha, cab, COL_MEDIA)
+        if anterior:
+            hist = celula(linha, cab, COL_HIST)
+            reg = f"{anterior} ({celula(linha, cab, COL_POSTADO)})"
+            valores[COL_HIST] = f"{hist}; {reg}" if hist else reg
         escrever(cfg, cab, num, valores)
-        print(f"  publicado: {media_id} {link}")
+        print("  publicado (Media ID e link gravados na planilha)")
 
 
 def main():
