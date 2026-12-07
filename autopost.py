@@ -1,7 +1,9 @@
 """Publicador agendado de Reels de teste.
 
-Le uma fila numa planilha Google, baixa o video de uma pasta do Google Drive e
-publica como Reel de teste pela API do Instagram. Pensado para rodar no
+Le uma fila numa planilha Google e publica como Reel de teste pela API do
+Instagram, mandando a Meta o link direto do video numa pasta do Google Drive
+(a pasta precisa estar como "qualquer pessoa com o link"). So publica videos
+aprovados (coluna Acao = "OK PUBLICAR!" na aba de videos). Pensado para rodar no
 GitHub Actions; todos os IDs e chaves vem de variaveis de ambiente (segredos).
 
 Variaveis: IG_USER_ID, IG_TOKEN, GOOGLE_SA_JSON, SHEET_ID, DRIVE_FOLDER_ID,
@@ -16,7 +18,6 @@ import json
 import os
 import re
 import sys
-import tempfile
 import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -26,11 +27,13 @@ from google.auth.transport.requests import AuthorizedSession
 from google.oauth2 import service_account
 
 GRAPH = "https://graph.facebook.com"
-RUPLOAD = "https://rupload.facebook.com/ig-api-upload"
 SHEETS = "https://sheets.googleapis.com/v4/spreadsheets"
 DRIVE = "https://www.googleapis.com/drive/v3/files"
 
 FILA_ABA = os.environ.get("FILA_ABA", "Testes Instagram")
+VIDEOS_ABA = os.environ.get("VIDEOS_ABA", "Vídeos gerados")
+APROVADO = "OK PUBLICAR!"
+ATRASO_MAX_H = 24  # agendado ha mais tempo que isso nao publica sozinho
 FUSO = ZoneInfo(os.environ.get("FUSO", "America/Sao_Paulo"))
 MAX_POR_RODADA = 2
 
@@ -113,25 +116,29 @@ def ig(cfg, metodo, caminho, **params):
         return r.json()
 
 
-def ig_enviar_video(cfg, container_id, caminho):
-    tamanho = os.path.getsize(caminho)
-    with open(caminho, "rb") as f:
-        r = requests.post(
-            f"{RUPLOAD}/{cfg.versao}/{container_id}",
-            headers={"Authorization": f"OAuth {cfg.ig_token}",
-                     "offset": "0", "file_size": str(tamanho)},
-            data=f, timeout=1800)
+def ig_post_json(cfg, caminho, corpo):
+    r = requests.post(f"{GRAPH}/{cfg.versao}/{caminho}",
+                      json=dict(corpo, access_token=cfg.ig_token), timeout=120)
     if not r.ok:
-        raise ErroAPI("Falha no envio do video: " + _msg_erro(r))
+        raise ErroAPI(_msg_erro(r))
+    return r.json()
 
 
-def publicar_reel_teste(cfg, caminho, legenda, estrategia):
-    cont = ig(cfg, "POST", f"{cfg.ig_user}/media", media_type="REELS",
-              upload_type="resumable", caption=legenda,
-              trial_params=json.dumps({"graduation_strategy": estrategia}))
-    cid = cont["id"]
-    print(f"  container {cid}; enviando video...")
-    ig_enviar_video(cfg, cid, caminho)
+def link_direto(file_id):
+    return ("https://drive.usercontent.google.com/download?id="
+            f"{file_id}&export=download&confirm=t")
+
+
+def publicar_reel_teste(cfg, file_id, legenda, estrategia):
+    # Reel de teste so funciona com video_url (no envio resumable a Meta
+    # ignora o trial_params e publica um reel normal).
+    cid = ig_post_json(cfg, f"{cfg.ig_user}/media", {
+        "media_type": "REELS",
+        "video_url": link_direto(file_id),
+        "caption": legenda,
+        "trial_params": {"graduation_strategy": estrategia},
+    })["id"]
+    print(f"  container {cid}; a Meta esta baixando o video")
     print("  processando", end="", flush=True)
     inicio = time.time()
     while True:
@@ -141,7 +148,8 @@ def publicar_reel_teste(cfg, caminho, legenda, estrategia):
             break
         if st.get("status_code") in ("ERROR", "EXPIRED"):
             print()
-            raise ErroAPI(f"Processamento falhou: {st.get('status_code')} {st.get('status', '')}")
+            raise ErroAPI(f"Processamento falhou: {st.get('status_code')} {st.get('status', '')}"
+                          " (a pasta do Drive esta como 'qualquer pessoa com o link'?)")
         if time.time() - inicio > 900:
             print()
             raise ErroAPI("Processamento passou de 15 min.")
@@ -190,6 +198,25 @@ def ler_fila(cfg):
     return cab, linhas[1:]
 
 
+def ler_videos(cfg):
+    """Mapa ID do video -> {'acao':..., 'legenda':...} da aba de videos."""
+    r = g(cfg, "GET", f"{SHEETS}/{cfg.sheet}/values/{aba_q(VIDEOS_ABA)}!A1:AZ")
+    linhas = r.json().get("values", [])
+    if not linhas:
+        return {}
+    cab = {n.strip(): i for i, n in enumerate(linhas[0]) if n.strip()}
+    for c in ("ID", "Ação"):
+        if c not in cab:
+            raise ErroAPI(f"A aba '{VIDEOS_ABA}' precisa da coluna '{c}'.")
+    mapa = {}
+    for linha in linhas[1:]:
+        vid = celula(linha, cab, "ID")
+        if vid:
+            mapa[vid] = {"acao": celula(linha, cab, "Ação"),
+                         "legenda": celula(linha, cab, "Legenda")}
+    return mapa
+
+
 def col_letra(i):
     s = ""
     i += 1
@@ -228,16 +255,6 @@ def achar_video(cfg, codigo):
         raise ErroAPI(f"Mais de um video para '{codigo}': "
                       + ", ".join(a["name"] for a in arquivos))
     return arquivos[0]
-
-
-def baixar(cfg, arquivo, destino):
-    r = cfg.google.get(f"{DRIVE}/{arquivo['id']}", params={"alt": "media"},
-                       stream=True, timeout=1800)
-    if not r.ok:
-        raise ErroAPI(f"Falha ao baixar do Drive: {r.status_code} {r.text[:200]}")
-    with open(destino, "wb") as f:
-        for bloco in r.iter_content(8 * 1024 * 1024):
-            f.write(bloco)
 
 
 # ------------------------------------------------------------------ util
@@ -282,6 +299,9 @@ def cmd_status(cfg):
     faltando = [c for c in ("Vídeo gerado", "Agendar para", "Media ID", "Erro") if c not in cab]
     if faltando:
         print(f"AVISO: colunas faltando na fila: {', '.join(faltando)}")
+    videos = ler_videos(cfg)
+    aprovados = sum(1 for v in videos.values() if v["acao"].strip().upper() == APROVADO)
+    print(f"Vídeos:    {len(videos)} na aba '{VIDEOS_ABA}', {aprovados} com Ação = '{APROVADO}'")
     r = g(cfg, "GET", DRIVE, params={
         "q": f"'{cfg.pasta}' in parents and trashed = false",
         "fields": "files(name)", "pageSize": 1000})
@@ -297,6 +317,7 @@ def cmd_postar(cfg):
         if c not in cab:
             sair(f"A aba '{FILA_ABA}' precisa da coluna '{c}'.")
     agora_ = agora()
+    videos = ler_videos(cfg)
     pendentes = []
     for i, linha in enumerate(linhas, start=2):
         codigo = celula(linha, cab, "Vídeo gerado")
@@ -309,10 +330,24 @@ def cmd_postar(cfg):
         if quando is None:
             escrever(cfg, cab, i, {"Erro": f"Data invalida em 'Agendar para': {quando_txt}"})
             continue
-        if quando <= agora_:
-            pendentes.append((quando, i, linha))
-    pendentes.sort()
-    print(f"{agora_:%d/%m/%Y %H:%M}: {len(pendentes)} publicacao(oes) no horario")
+        if quando > agora_:
+            continue
+        info = videos.get(codigo)
+        if info is None:
+            escrever(cfg, cab, i, {"Erro": f"{codigo} nao existe na aba '{VIDEOS_ABA}'"})
+            continue
+        if info["acao"].strip().upper() != APROVADO:
+            print(f"Linha {i}: {codigo} no horario, mas Ação = '{info['acao']}' "
+                  f"(precisa ser '{APROVADO}'); aguardando aprovacao")
+            continue
+        atraso_h = (agora_ - quando).total_seconds() / 3600
+        if atraso_h > ATRASO_MAX_H:
+            escrever(cfg, cab, i, {"Erro": f"Horario passou ha {atraso_h:.0f} h sem publicar; "
+                                           "reagende em 'Agendar para' e apague este erro"})
+            continue
+        pendentes.append((quando, i, linha, info))
+    pendentes.sort(key=lambda x: (x[0], x[1]))
+    print(f"{agora_:%d/%m/%Y %H:%M}: {len(pendentes)} publicacao(oes) liberada(s) no horario")
     if not pendentes:
         return
 
@@ -323,21 +358,18 @@ def cmd_postar(cfg):
         print("Cota da API esgotada; tenta na proxima rodada.")
         return
 
-    for quando, num, linha in pendentes[:min(MAX_POR_RODADA, livre)]:
+    for quando, num, linha, info in pendentes[:min(MAX_POR_RODADA, livre)]:
         codigo = celula(linha, cab, "Vídeo gerado")
-        legenda = celula(linha, cab, "Legenda")
+        # A descricao vem da coluna Legenda da aba de videos (fonte unica para
+        # todas as redes); a Legenda da fila so e usada se aquela estiver vazia.
+        legenda = info["legenda"] or celula(linha, cab, "Legenda")
         estrategia = (celula(linha, cab, "Estratégia") or "MANUAL").upper()
         if estrategia not in ("MANUAL", "SS_PERFORMANCE"):
             estrategia = "MANUAL"
         print(f"Linha {num}: {codigo} (agendado {quando:%d/%m %H:%M})")
         try:
             arq = achar_video(cfg, codigo)
-            with tempfile.TemporaryDirectory() as tmp:
-                destino = os.path.join(tmp, "video" + os.path.splitext(arq["name"])[1])
-                mb = int(arq.get("size", 0)) / 1024 / 1024
-                print(f"  baixando do Drive ({mb:.0f} MB)...")
-                baixar(cfg, arq, destino)
-                media_id, link = publicar_reel_teste(cfg, destino, legenda, estrategia)
+            media_id, link = publicar_reel_teste(cfg, arq["id"], legenda, estrategia)
         except ErroAPI as e:
             print(f"  ERRO: {e}")
             escrever(cfg, cab, num, {"Erro": f"{agora():%d/%m/%Y %H:%M} {e}"[:500]})
@@ -346,6 +378,8 @@ def cmd_postar(cfg):
                    "Link": link}
         if not celula(linha, cab, "Estratégia"):
             valores["Estratégia"] = estrategia
+        if not celula(linha, cab, "Legenda") and legenda:
+            valores["Legenda"] = legenda
         escrever(cfg, cab, num, valores)
         print(f"  publicado: {media_id} {link}")
 
